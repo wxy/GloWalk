@@ -139,7 +139,7 @@ SWIFT_DIRS = ["GloWalk", "GloWalkTests"]
 # helpItem(icon:title:desc:) helper.
 KEY_CALL = re.compile(
     r"(?:Text|LocalizedStringKey|NSLocalizedString|String\s*\(\s*localized|str)\s*[({]"
-    r"|confirmationDialog\s*\("
+    r"|(?:confirmationDialog|Label|Toggle|alert|navigationTitle)\s*\("
     r"|Button\s*\(\s*\""
     r"|helpItem\s*\(")
 KEY_SHAPE = re.compile(r"^%(@|lld|ld|[a-z])(\s|%|$)|^[a-z][a-zA-Z0-9]*(?:\.[a-zA-Z0-9]+)+$")
@@ -181,7 +181,7 @@ def referenced_keys() -> set:
             if not KEY_CALL.search(line):
                 continue
             # SF Symbol / asset arguments are not localization keys.
-            clean = re.sub(r'(?:icon|systemName|image|asset)\s*:\s*"[^"]*"', "", line)
+            clean = re.sub(r'(?:icon|systemName|systemImage|image|asset)\s*:\s*"[^"]*"', "", line)
             for lit in re.findall(r'"([^"\n]+)"', clean):
                 if KEY_SHAPE.match(lit):
                     keys.add(lit)

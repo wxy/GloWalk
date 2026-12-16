@@ -3,7 +3,7 @@ import CoreData
 import HealthKit
 
 enum HealthSyncState: String {
-    case pending, synced, failed, skipped
+    case pending, synced, partial, failed, skipped
 }
 
 @MainActor
@@ -16,6 +16,8 @@ final class HealthSyncService {
         self.store = store
         self.context = context
     }
+
+    var isAvailable: Bool { store.isAvailable }
 
     func sync(session: WalkSession) async {
         guard store.isAvailable else { return }
@@ -69,34 +71,36 @@ final class HealthSyncService {
         }
     }
 
-    /// Delete the Health workouts written for the given sessions (metadata
-    /// keyed by GloWalkSessionID). No-op when Health is unavailable or the
-    /// user hasn't granted write access — mirrors the write path.
-    func deleteWorkouts(sessionIDs: [String]) async {
+    @discardableResult
+    func deleteWorkouts(sessionIDs: [String]) async -> Bool {
         guard store.isAvailable,
-              store.authorizationStatus(for: HKObjectType.workoutType())
-                == .sharingAuthorized else { return }
-        for id in sessionIDs {
-            do {
+              store.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized else { return false }
+        do {
+            for id in sessionIDs {
                 try await store.deleteWorkouts(sessionID: id)
-            } catch {
-                Log.error("Health workout delete failed: \(error)")
             }
+            return true
+        } catch {
+            Log.error("Health record delete failed: \(error)")
+            return false
         }
     }
 
     private func write(session: WalkSession) async {
         let id = session.objectID
-        guard !session.isDeleted, session.healthSyncState != HealthSyncState.synced.rawValue,
+        guard session.managedObjectContext != nil, !session.isDeleted,
+              session.healthSyncState != HealthSyncState.synced.rawValue,
               Self.inFlight.insert(id).inserted else { return }
         defer { Self.inFlight.remove(id) }
         setState(.pending, session: session)
         do {
+            let samples = HealthWorkoutFactory.samples(session: session)
+            let allowed = samples.filter { store.authorizationStatus(for: $0.quantityType) == .sharingAuthorized }
             try await store.save(
                 workout: HealthWorkoutFactory.workout(session: session),
-                samples: HealthWorkoutFactory.samples(session: session),
+                samples: allowed,
                 routeLocations: HealthWorkoutFactory.routeLocations(session: session))
-            setState(.synced, session: session)
+            setState(allowed.count == samples.count ? .synced : .partial, session: session)
         } catch {
             setState(.failed, session: session)
         }
@@ -111,7 +115,7 @@ final class HealthSyncService {
     }
 
     private func setState(_ state: HealthSyncState, session: WalkSession) {
-        guard !session.isDeleted else { return }
+        guard session.managedObjectContext != nil, !session.isDeleted else { return }
         session.healthSyncState = state.rawValue
         if context.hasChanges {
             do { try context.save() } catch {

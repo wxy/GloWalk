@@ -9,6 +9,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showClearConfirm = false
     @State private var clearDone = false
+    @State private var showClearError = false
+    @State private var isClearing = false
     @State private var taglineSeed = 0
 
     var body: some View {
@@ -61,7 +63,10 @@ struct SettingsView: View {
         .alert(L10n.settingsClearTitle, isPresented: $showClearConfirm) {
             Button(L10n.settingsCancel, role: .cancel) {}
             Button(L10n.settingsClear, role: .destructive) { clearData() }
-        } message: { Text(L10n.settingsClearMessage) }
+        } message: { Text("walk.clearHistoryMessage") }
+        .alert("walk.deleteFailed", isPresented: $showClearError) {
+            Button(L10n.settingsDone, role: .cancel) {}
+        }
     }
 
     // MARK: - Sections
@@ -89,6 +94,29 @@ struct SettingsView: View {
             NavigationLink { PermissionsView() } label: {
                 Text(L10n.settingsPermissions).font(.gloBody(14)).foregroundColor(.white)
             }
+            Toggle("walk.weather", isOn: $prefs.weatherEnabled)
+            Toggle("walk.healthSync", isOn: $prefs.healthSyncEnabled)
+                .disabled(!HKHealthStore.isHealthDataAvailable())
+                .onChange(of: prefs.healthSyncEnabled) { enabled in
+                    guard enabled else { return }
+                    Task {
+                        let store = HealthKitStore()
+                        do {
+                            try await store.requestAuthorization(toShare: HealthKitStore.writeTypes, read: [])
+                            guard prefs.healthSyncEnabled else { return }
+                            prefs.healthSyncEnabled = store.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized
+                        } catch {
+                            prefs.healthSyncEnabled = false
+                        }
+                        if prefs.healthSyncEnabled {
+                            let service = HealthSyncService(
+                                store: store, context: PersistenceController.shared.container.viewContext
+                            )
+                            await service.retryPending()
+                        }
+                    }
+                }
+            NavigationLink { PrivacyInformationView() } label: { Text(L10n.privacyTitle) }
             Button(action: { showClearConfirm = true }) {
                 HStack {
                     Text(L10n.settingsClearRecords).font(.gloBody(14)).foregroundColor(.red)
@@ -96,6 +124,7 @@ struct SettingsView: View {
                     if clearDone { Text(L10n.settingsCleared).font(.gloBody(12)).foregroundColor(.gloGold) }
                 }
             }
+            .disabled(isClearing)
         }
     }
 
@@ -139,27 +168,18 @@ struct SettingsView: View {
     }
 
     private func clearData() {
-        let ctx = PersistenceController.shared.container.viewContext
-        // Snapshot the Health-linked IDs before wiping the store.
-        let request = NSFetchRequest<WalkSession>(entityName: "WalkSession")
-        let allSessions = (try? ctx.fetch(request)) ?? []
-        let ids = allSessions.compactMap { $0.id?.uuidString }
-        let req: NSFetchRequest<NSFetchRequestResult> = WalkSession.fetchRequest()
-        _ = try? ctx.execute(NSBatchDeleteRequest(fetchRequest: req))
-        NightMemoryDiscovery.markSeen()
-        // NSBatchDeleteRequest bypasses the context's registered objects; reset
-        // so the in-memory state matches the store (stale "ghost" objects
-        // would otherwise trigger "could not fulfill fault" on later access).
-        ctx.reset()
-        if !ids.isEmpty {
-            let service = HealthSyncService(
-                store: HealthKitStore(),
-                context: PersistenceController.shared.container.viewContext)
-            Task { await service.deleteWorkouts(sessionIDs: ids) }
+        isClearing = true
+        Task {
+            defer { isClearing = false }
+            do {
+                try await PersistenceController.shared.deleteHistory()
+                NightMemoryDiscovery.markSeen()
+                clearDone = true
+                Haptic.medium()
+            } catch {
+                showClearError = true
+            }
         }
-        clearDone = true
-        Haptic.medium()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { clearDone = false }
     }
 
     private func attributionRow(icon: String, label: String, linkLabel: LocalizedStringKey,

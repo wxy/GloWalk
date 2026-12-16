@@ -68,12 +68,13 @@ struct PosterSnapshot {
 
 final class PosterGenerator {
     @MainActor
-    static func generate(session: WalkSession) async -> UIImage {
-        (await generateWithMetadata(session: session)).image
+    static func generate(session: WalkSession, forExport: Bool = false, includeRoute: Bool = true) async -> UIImage {
+        (await generateWithMetadata(session: session, forExport: forExport, includeRoute: includeRoute)).image
     }
 
     @MainActor
-    static func generateWithMetadata(session: WalkSession) async -> PosterGenerationResult {
+    static func generateWithMetadata(session: WalkSession, forExport: Bool = false,
+                                     includeRoute: Bool = true) async -> PosterGenerationResult {
         let acquiredKeys = acquiredMemoryKeys(for: session)
         let hadSavedMemory = session.memoryTaglineKey
             .flatMap { Tagline.savedNightMemory(key: $0) } != nil
@@ -88,13 +89,14 @@ final class PosterGenerator {
             PersistenceController.shared.save()
         }
         if isNewMemory { NightMemoryDiscovery.markUnseen() }
-        let size = UIScreen.main.nativeBounds.size
+        let size = CGSize(width: 1200, height: 2600)
         let celestialImage = loadCelestialImage(for: snapshot.startTime,
                                                 moonPhase: snapshot.moonPhase)
         // Render the heavy UIGraphics pass on a background executor so the
         // main thread isn't blocked during the end-of-walk transition.
         let image = await Task.detached(priority: .userInitiated) {
-            render(snapshot: snapshot, size: size, celestialImage: celestialImage)
+            render(snapshot: snapshot, size: size, scale: forExport ? 1 : 0.5,
+                   celestialImage: celestialImage, includeRoute: includeRoute)
         }.value
         return PosterGenerationResult(image: image, isNewMemory: isNewMemory)
     }
@@ -106,7 +108,7 @@ final class PosterGenerator {
         request.predicate = NSPredicate(format: "memoryTaglineKey != nil")
         do {
             return Set(try context.fetch(request)
-                .filter(\.isCompleteRecord)
+                .filter { $0.endTime != nil && $0.endType != "abandoned" }
                 .compactMap(\.memoryTaglineKey))
         } catch {
             Log.error("Night memory lookup failed: \(error)")
@@ -116,9 +118,13 @@ final class PosterGenerator {
 
     /// The actual UIGraphicsImageRenderer pass — runs off the main thread.
     nonisolated private static func render(snapshot: PosterSnapshot,
-                                           size: CGSize,
-                                           celestialImage: UIImage?) -> UIImage {
-        let renderer = UIGraphicsImageRenderer(size: size)
+                                           size: CGSize, scale: CGFloat,
+                                           celestialImage: UIImage?, includeRoute: Bool) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+        format.preferredRange = .standard
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
         let gold = UIColor(red: 0.769, green: 0.643, blue: 0.290, alpha: 1)
 
         return renderer.image { ctx in
@@ -133,7 +139,9 @@ final class PosterGenerator {
             drawCelestialCorner(celestialImage, size: size, ctx: ctx)
 
             // Constellation path overlay
-            drawConstellationPath(snapshot: snapshot, size: size, ctx: ctx)
+            if includeRoute {
+                drawConstellationPath(snapshot: snapshot, size: size, ctx: ctx)
+            }
 
             // The walk-specific sentence is the poster's narrative center.
             drawMemoryPhrase(snapshot: snapshot, size: size, gold: gold, ctx: ctx)
@@ -258,10 +266,9 @@ final class PosterGenerator {
         projector.forEachSegment { pt1, pt2, cp1, cp2, avgTorch in
             // Brighter torch (flashlight) → brighter, slightly thicker line.
             // Rendered in native pixels, so the same formula as the HUD
-            // multiplied by the device scale gives identical visual weight
             // (the poster is ~3x the HUD's point resolution).
             let alpha = CGFloat(0.3 + avgTorch * 0.5)
-            let width = CGFloat((0.6 + avgTorch * 1.0) * UIScreen.main.scale)
+            let width = CGFloat((0.6 + avgTorch) * 3)
 
             let path = UIBezierPath()
             path.move(to: pt1)
@@ -324,19 +331,27 @@ final class PosterGenerator {
         let cardPath = UIBezierPath(roundedRect: cardRect, cornerRadius: 24)
         UIColor.black.withAlphaComponent(0.3).setFill(); cardPath.fill()
 
-        drawCenteredText("\(snapshot.totalSteps)\(L10n.posterStepsUnit)",
-            font: wenKaiLight(72),
-            color: gold, y: cardY + cardH * 0.10, size: size, ctx: ctx)
-
-        let dist = snapshot.totalDistance
-        let distStr = dist < 1000
-            ? String(format: "%.0f%@", dist, L10n.posterMetersUnit)
-            : String(format: "%.1f%@", dist / 1000, L10n.posterKmUnit)
-        var detail = distStr
-        if snapshot.endTime != nil {
-            detail += "  ·  \(Int(snapshot.duration / 60))\(L10n.posterMinutesUnit)"
+        let seconds = Int(snapshot.duration)
+        let duration = String(format: "%d:%02d", seconds / 60, seconds % 60)
+        let headline: String
+        var detail: [String] = []
+        if snapshot.totalSteps > 0 {
+            headline = "\(snapshot.totalSteps)\(L10n.posterStepsUnit)"
+            detail.append(duration)
+        } else {
+            headline = duration
         }
-        drawCenteredText(detail, font: wenKaiRegular(26),
+        if snapshot.totalDistance > 0 {
+            let distance = snapshot.totalDistance
+            let formatted = distance < 1000
+                ? String(format: "%.0f%@", distance, L10n.posterMetersUnit)
+                : String(format: "%.1f%@", distance / 1000, L10n.posterKmUnit)
+            detail.insert(formatted, at: 0)
+        }
+
+        drawCenteredText(headline, font: wenKaiLight(72),
+                         color: gold, y: cardY + cardH * 0.10, size: size, ctx: ctx)
+        drawCenteredText(detail.joined(separator: "  ·  "), font: wenKaiRegular(26),
             color: UIColor.white.withAlphaComponent(0.55),
             y: cardY + cardH * 0.58, size: size, ctx: ctx)
     }

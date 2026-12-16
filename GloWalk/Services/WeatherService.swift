@@ -26,30 +26,51 @@ final class WeatherService: ObservableObject {
     private var weatherKitFailures = 0
     private let weatherKitMaxFailures = 2
 
+    private struct Reading {
+        let latitude: Double
+        let longitude: Double
+        let date: Date
+        let condition: String
+        let provider: Provider
+    }
+
+    private static var cachedReading: Reading?
+
     func fetch(at location: CLLocation) async {
-        // Try Apple WeatherKit first (richer data, restricted in China)
-        if #available(iOS 16, *) {
-            if weatherKitFailures >= weatherKitMaxFailures {
-                Log.debug("[Weather] WeatherKit skipped — \(weatherKitFailures) consecutive failures this walk, using Open-Meteo")
-            } else if let condition = await tryWeatherKit(at: location) {
-                currentCondition = condition
-                provider = .apple
+        // Roughly a kilometre is enough for the weather used here.
+        let latitude = (location.coordinate.latitude * 100).rounded() / 100
+        let longitude = (location.coordinate.longitude * 100).rounded() / 100
+        if let reading = Self.cachedReading,
+           reading.latitude == latitude, reading.longitude == longitude,
+           Date().timeIntervalSince(reading.date) < 900 {
+            currentCondition = reading.condition
+            provider = reading.provider
+            return
+        }
+
+        let coarseLocation = CLLocation(latitude: latitude, longitude: longitude)
+        if #available(iOS 16, *), weatherKitFailures < weatherKitMaxFailures {
+            let condition = await tryWeatherKit(at: coarseLocation)
+            guard !Task.isCancelled else { return }
+            if let condition {
+                accept(condition, provider: .apple, at: coarseLocation)
                 weatherKitFailures = 0
-                Log.debug("[Weather] Apple WeatherKit success: \(condition)")
                 return
-            } else {
-                weatherKitFailures += 1
             }
+            weatherKitFailures += 1
         }
-        // Fall back to Open-Meteo (free, works globally including China)
-        if let condition = await tryOpenMeteo(at: location) {
-            currentCondition = condition
-            provider = .openMeteo
-            Log.debug("[Weather] Open-Meteo success: \(condition)")
-        } else {
-            provider = .none
-            Log.error("[Weather] No weather available — WeatherKit and Open-Meteo both failed")
+        guard !Task.isCancelled else { return }
+        if let condition = await tryOpenMeteo(at: coarseLocation), !Task.isCancelled {
+            accept(condition, provider: .openMeteo, at: coarseLocation)
         }
+    }
+
+    private func accept(_ condition: String, provider: Provider, at location: CLLocation) {
+        Self.cachedReading = Reading(latitude: location.coordinate.latitude,
+                                     longitude: location.coordinate.longitude, date: Date(),
+                                     condition: condition, provider: provider)
+        currentCondition = condition
+        self.provider = provider
     }
 
     // MARK: - Apple WeatherKit (iOS 16+)
@@ -57,8 +78,8 @@ final class WeatherService: ObservableObject {
     @available(iOS 16, *)
     private func tryWeatherKit(at location: CLLocation) async -> String? {
         do {
-            let weather = try await WeatherKit.WeatherService.shared.weather(for: location)
-            return normalize(weather.currentWeather.condition)
+            let weather = try await WeatherKit.WeatherService.shared.weather(for: location, including: .current)
+            return normalize(weather.condition)
         } catch {
             Log.error("[Weather] WeatherKit failed, falling back to Open-Meteo: \(error.localizedDescription)")
             return nil

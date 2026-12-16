@@ -35,7 +35,7 @@ final class NightWalkTests: XCTestCase {
         XCTAssertEqual(segments[1].2, 0.8, accuracy: 0.001)
     }
 
-    func testInterruptedRecoveryKeepsOnlyCompleteCheckpoint() throws {
+    func testInterruptedRecoveryKeepsMeasuredCheckpoints() throws {
         let persistence = PersistenceController(inMemory: true)
         let context = persistence.container.viewContext
         let complete = WalkSession.create(in: context, moonPhase: "full_moon", weatherCondition: nil)
@@ -49,11 +49,18 @@ final class NightWalkTests: XCTestCase {
         let incomplete = WalkSession.create(in: context, moonPhase: "full_moon", weatherCondition: nil)
         incomplete.totalSteps = 12
         incomplete.activeDuration = 30
+        let stepsOnly = WalkSession.create(in: context, moonPhase: "full_moon", weatherCondition: nil)
+        stepsOnly.totalSteps = 12
+        stepsOnly.activeDuration = 25
+        stepsOnly.lastCheckpoint = Date()
+        let elapsedOnly = WalkSession.create(in: context, moonPhase: "full_moon", weatherCondition: nil)
+        elapsedOnly.activeDuration = 90
+        elapsedOnly.lastCheckpoint = Date()
         persistence.save()
         persistence.recoverInterruptedWalks()
         let records = try context.fetch(NSFetchRequest<WalkSession>(entityName: "WalkSession"))
-        XCTAssertEqual(records.count, 1)
-        XCTAssertEqual(records.first?.id, complete.id)
+        XCTAssertEqual(records.count, 2)
+        XCTAssertEqual(Set(records.compactMap(\.id)), Set([complete.id, stepsOnly.id].compactMap { $0 }))
         XCTAssertEqual(complete.endTime, complete.lastCheckpoint)
         XCTAssertEqual(complete.healthSyncState, "pending")
         XCTAssertEqual(complete.duration, 30)

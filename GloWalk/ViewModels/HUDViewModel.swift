@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import CoreLocation
+import CoreMotion
 
 @MainActor
 final class HUDViewModel: ObservableObject {
@@ -12,9 +13,11 @@ final class HUDViewModel: ObservableObject {
     private var completedSteps = 0
 
     var canSaveWalk: Bool {
-        (isPaused ? completedSteps : completedSteps + sensorManager.stepCount) > 0 && locationManager.totalDistance > 0
-            && (currentWalkSession?.pathPointsArray.count ?? 0) >= 2 && walkClock.elapsed() > 0
+        canSaveDuration && (walkSteps > 0 || locationManager.totalDistance > 0)
     }
+    var canSaveDuration: Bool { walkClock.elapsed() > 0 }
+    var hasRoute: Bool { (currentWalkSession?.pathPointsArray.count ?? 0) >= 2 }
+    private var walkSteps: Int { isPaused ? completedSteps : completedSteps + sensorManager.stepCount }
     @Published var elapsedDistance: String = String(format: L10n.hudDistanceMeters, 0.0)
     private var displayDistance: Double = 0
     @Published var elapsedMinutes: Int = 0
@@ -26,7 +29,11 @@ final class HUDViewModel: ObservableObject {
     /// mystery.
     @Published var isThermalNoticeVisible: Bool = false
     /// True when camera permission is denied — ambient light sensing unavailable.
-    @Published var cameraDeniedForAmbient: Bool = false
+    @Published private(set) var cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+    @Published private(set) var motionAuthorization = CMPedometer.authorizationStatus()
+    @Published private(set) var torchLevel: Double?
+    @Published private(set) var isEstimatingDistance = false
+    private var wasLightingBeforeOcclusion = false
     @Published var pathPoints: [PathPoint] = []
     @Published var gpsActive: Bool = false
     /// GPS fix accuracy in meters (CLLocation.horizontalAccuracy), nil when no
@@ -119,6 +126,15 @@ final class HUDViewModel: ObservableObject {
         originalScreenBrightness = UIScreen.main.brightness
 
         sensorManager.start()
+        sensorManager.onStepAuthorizationChanged = { [weak self] in
+            guard let self else { return }
+            let status = CMPedometer.authorizationStatus()
+            guard self.motionAuthorization != status else { return }
+            self.motionAuthorization = status
+            if self.isActive, !self.isPaused, status == .authorized {
+                self.sensorManager.startAuthorizedMotion()
+            }
+        }
         // Screen brightness follows ambient at the sensor's sample rate (2Hz)
         // instead of the 1s tick, so it responds to light changes immediately.
         sensorManager.onAmbientUpdate = { [weak self] in
@@ -142,18 +158,7 @@ final class HUDViewModel: ObservableObject {
 
         locationManager.startRecording(session: currentWalkSession!)
 
-        // Weather fetch — try immediately, retry up to 2 more times with 5s delay
-        Task { [weak self] in
-            for i in 0..<3 {
-                guard let self = self, self.isActive else { return }
-                if i > 0 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
-                if let loc = self.locationManager.currentLocation {
-                    await self.weatherService.fetch(at: loc)
-                    if self.weatherService.currentCondition != nil { break }
-                }
-            }
-        }
-
+        tick()
         startSensorLoop()
     }
 
@@ -162,11 +167,29 @@ final class HUDViewModel: ObservableObject {
     private var sensorTick: Int = 0
     private var cachedMoonPhase: (phase: String, illumination: Double)?
     private var lastMoonUpdateTick: Int = -60  // force first compute
-    /// Weather auto-retry: the start-of-walk attempts can all fail (cold
-    /// start, airplane mode), which would otherwise leave the weather factor
-    /// off for the whole walk. Re-attempt every 5 minutes while it's missing.
-    private var weatherRetryTick = 0
-    private var isFetchingWeather = false
+    private var weatherTask: Task<Void, Never>?
+    private var lastWeatherAttempt = Date.distantPast
+
+    func refreshPermissions() {
+        let oldMotion = motionAuthorization
+        motionAuthorization = CMPedometer.authorizationStatus()
+        cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+        guard isActive, !isPaused else { return }
+        sensorManager.startAmbientLightSampling()
+        if oldMotion != .authorized, motionAuthorization == .authorized {
+            sensorManager.startAuthorizedMotion()
+        }
+    }
+
+    func enableAutomaticLighting() async {
+        _ = await AVCaptureDevice.requestAccess(for: .video)
+        refreshPermissions()
+    }
+
+    func enableSteps() {
+        guard isActive, !isPaused else { return }
+        sensorManager.startPedometer()
+    }
 
     private func startSensorLoop() {
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -205,7 +228,7 @@ final class HUDViewModel: ObservableObject {
             devicePitch: sensorManager.devicePitch,
             deviceRoll: sensorManager.deviceRoll,
             moonIllumination: moonIllum,
-            weather: weatherService.currentCondition,
+            weather: UserPreferences.shared.weatherEnabled ? weatherService.currentCondition : nil,
             darkAdaptationMinutes: walkClock.elapsed() / 60.0,
             isDaylight: isDaylight
         )
@@ -216,12 +239,12 @@ final class HUDViewModel: ObservableObject {
         // leaving the factor cards stale (names empty, deductions ~0).
         lightEngine.update(sensors: snap)
         if sensorManager.isOccluded && !isTorchOccluded {
+            wasLightingBeforeOcclusion = (torchLevel ?? 0) > 0
             isTorchOccluded = true
-            sensorManager.setTorchLevel(0)
         } else if !sensorManager.isOccluded && isTorchOccluded {
             isTorchOccluded = false
+            wasLightingBeforeOcclusion = false
         }
-        cameraDeniedForAmbient = AVCaptureDevice.authorizationStatus(for: .video) == .denied
         let gate = LoopGate(pitchDeg: sensorManager.devicePitch,
                             isOccluded: sensorManager.isOccluded,
                             isDaylight: isDaylight)
@@ -235,46 +258,26 @@ final class HUDViewModel: ObservableObject {
             Log.debug("[Loop] backGroundLuminance nil — closed loop inactive, LightEngine fallback")
         }
         usesClosedLoop = FeatureFlags.torchClosedLoop && sensorManager.backGroundLuminance != nil && !lightEngine.isManual
-        if lightEngine.isManual {
-            // 手动模式：所有自动调整机制关闭，亮度 = 手动值。
-            // 仅遮挡仍优先关灯（安全），白天门控与因子模型都让位。
-            if sensorManager.isOccluded {
-                brightness = 0
-            } else {
-                brightness = thermallyCapped(lightEngine.targetBrightness)
-            }
-            sensorManager.setTorchLevel(brightness)
-            locationManager.currentTorchBrightness = brightness
-        } else if FeatureFlags.torchClosedLoop, let y = sensorManager.backGroundLuminance {
-            // 闭环接管手电；遮挡/白天按全局约束优先关灯。
-            if sensorManager.isOccluded || isDaylight {
-                brightness = 0
-            } else {
-                brightness = min(max(thermallyCapped(min(closedLoopBrightness(measured: y, gate: gate), lightEngine.batterySaverCap)),
-                                     0.05), 1.0)
-            }
-            sensorManager.setTorchLevel(brightness)
-            locationManager.currentTorchBrightness = brightness
-        } else if !isTorchOccluded {
-            brightness = thermallyCapped(lightEngine.targetBrightness)
-            sensorManager.setTorchLevel(brightness)
-            locationManager.currentTorchBrightness = brightness
+        let requestedLevel: Double
+        if sensorManager.isOccluded {
+            requestedLevel = 0
+        } else if lightEngine.isManual {
+            requestedLevel = lightEngine.targetBrightness
+        } else if FeatureFlags.torchClosedLoop, let luminance = sensorManager.backGroundLuminance {
+            requestedLevel = isDaylight ? 0 : min(max(closedLoopBrightness(measured: luminance, gate: gate), 0.05),
+                                                  lightEngine.batterySaverCap)
+        } else {
+            requestedLevel = lightEngine.targetBrightness
         }
-        let thermal = ProcessInfo.processInfo.thermalState
-        isThermalNoticeVisible = (thermal == .serious || thermal == .critical)
-            && brightness > 0.05
+        applyTorchLevel(requestedLevel)
 
-        weatherRetryTick += 1
-        if weatherRetryTick % 300 == 0 {
-            retryWeatherIfNeeded()
-        }
+        updateWeather()
+
         stepCount = completedSteps + sensorManager.stepCount
         let dist = locationManager.totalDistance
 
         let isActuallyMoving = stepCount > lastStepCount
-        if isActuallyMoving {
-            displayDistance = dist
-        }
+        displayDistance = dist
         lastStepCount = stepCount
 
         // Cadence: steps/second over a 3-tick rolling window, smoothed
@@ -286,14 +289,15 @@ final class HUDViewModel: ObservableObject {
 
         currentHeading = locationManager.currentHeading?.trueHeading ?? 0
         locationManager.externalStepCount = sensorManager.stepCount
+        locationManager.usesStepCounting = motionAuthorization == .authorized && CMPedometer.isStepCountingAvailable()
         // Feed real sensor values so recorded path points carry true ambient
         // light and torch brightness (torch drives the constellation coloring).
         locationManager.currentAmbientLight = sensorManager.ambientLightLevel
-        locationManager.currentTorchBrightness = brightness
         locationManager.updateDeadReckoning(
             stepCount: sensorManager.stepCount,
             heading: currentHeading
         )
+        isEstimatingDistance = locationManager.isEstimating
         let ambient = sensorManager.ambientLightLevel
         // In bright daylight push the UI to full brightness so it stays readable.
         uiBrightnessBoost = isDaylight ? 3.5 : (1.0 + ambient * 2.0)
@@ -303,9 +307,12 @@ final class HUDViewModel: ObservableObject {
         gpsActive = locationManager.isRecording &&
             (locationManager.authorizationStatus == .authorizedWhenInUse ||
              locationManager.authorizationStatus == .authorizedAlways)
-        gpsAccuracyMeters = locationManager.isRecording
-            ? locationManager.currentLocation?.horizontalAccuracy
-            : nil
+        if gpsActive, let location = locationManager.currentLocation,
+           location.horizontalAccuracy > 0, Date().timeIntervalSince(location.timestamp) <= 10 {
+            gpsAccuracyMeters = location.horizontalAccuracy
+        } else {
+            gpsAccuracyMeters = nil
+        }
         pathPoints = currentWalkSession?.pathPointsArray ?? []
         elapsedMinutes = Int(walkClock.elapsed() / 60)
 
@@ -314,7 +321,7 @@ final class HUDViewModel: ObservableObject {
         // The five factors' deductions are rescaled to the ACTUAL brightness
         // gap so the HUD reconciles: brightness + sum(deductions) = 100%. The
         // share proportions come from the model's fresh shortfall attribution.
-        let gap = max(0.0, 1.0 - brightness)
+        let gap = max(0.0, 1.0 - (torchLevel ?? 0))
         let shareSum = d.ambientShare + d.postureShare + d.darkShare
                      + d.moonShare + d.weatherShare
         func deduction(_ share: Double) -> Int {
@@ -326,12 +333,12 @@ final class HUDViewModel: ObservableObject {
             brightnessDelta: deduction(d.moonShare),
             isActive: lightEngine.moonFactorActive
         )
-        let hasWeather = weatherService.currentCondition != nil
+        let hasWeather = UserPreferences.shared.weatherEnabled && weatherService.currentCondition != nil
         weatherCard = WeatherCardData(
             condition: hasWeather ? d.weatherCondition : "...",
             brightnessDelta: deduction(d.weatherShare),
             isActive: lightEngine.weatherFactorActive,
-            provider: weatherService.provider
+            provider: hasWeather ? weatherService.provider : .none
         )
         factorCards = [
             FactorCardData(id: "ambient", icon: "eye.fill",
@@ -363,17 +370,19 @@ final class HUDViewModel: ObservableObject {
 
     // MARK: - Weather Auto-Retry
 
-    /// Re-attempt the weather fetch mid-walk when it failed at start. The
-    /// 5-minute cadence is cheap (one request), and a nil condition would
-    /// otherwise silently disable the weather factor for the whole walk.
-    private func retryWeatherIfNeeded() {
-        guard !isFetchingWeather,
-              weatherService.currentCondition == nil,
-              let loc = locationManager.currentLocation else { return }
-        isFetchingWeather = true
-        Task { [weak self] in
-            defer { self?.isFetchingWeather = false }
-            await self?.weatherService.fetch(at: loc)
+    private func updateWeather() {
+        guard UserPreferences.shared.weatherEnabled else {
+            weatherTask?.cancel()
+            return
+        }
+        guard weatherTask == nil, weatherService.currentCondition == nil,
+              Date().timeIntervalSince(lastWeatherAttempt) >= 300,
+              let location = locationManager.currentLocation else { return }
+        lastWeatherAttempt = Date()
+        weatherTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.weatherTask = nil }
+            await self.weatherService.fetch(at: location)
         }
     }
 
@@ -471,7 +480,9 @@ final class HUDViewModel: ObservableObject {
         completedSteps = stepCount
         isPaused = true
         sensorManager.onAmbientUpdate = nil
-        sensorManager.stop()
+        torchLevel = sensorManager.stop()
+        wasLightingBeforeOcclusion = false
+        weatherTask?.cancel()
         locationManager.stopRecording()
         sensorTimer?.invalidate()
         brightness = 0
@@ -504,7 +515,7 @@ final class HUDViewModel: ObservableObject {
     private func checkpoint() {
         guard let session = currentWalkSession else { return }
         // While paused the last sensor reading has already been accumulated.
-        stepCount = isPaused ? completedSteps : completedSteps + sensorManager.stepCount
+        stepCount = walkSteps
         session.totalSteps = Int64(stepCount)
         session.totalDistance = locationManager.totalDistance
         session.activeDuration = NSNumber(value: walkClock.elapsed())
@@ -513,38 +524,58 @@ final class HUDViewModel: ObservableObject {
         if !points.isEmpty {
             session.avgLightLevel = points.reduce(0) { $0 + $1.ambientLight } / Double(points.count)
         }
-        session.weatherCondition = weatherService.currentCondition
+        session.weatherCondition = UserPreferences.shared.weatherEnabled ? weatherService.currentCondition : nil
         PersistenceController.shared.save()
     }
 
-    func discardZeroStepWalk() {
-        finishWalk(showPoster: false, discard: true)
-    }
-
-    func endWalkAndNotify() { finishWalk(showPoster: true) }
-    func endWalkAbruptly() { finishWalk(showPoster: false) }
-
-    private func finishWalk(showPoster: Bool, discard: Bool = false) {
-        guard isActive else { return }
-        if !isPaused { pauseWalk() }
+    func discardWalk() -> Bool {
+        guard isActive, let session = currentWalkSession,
+              let context = session.managedObjectContext else { return false }
+        pauseWalk()
+        context.delete(session)
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            Log.error("Walk discard failed: \(error)")
+            return false
+        }
+        currentWalkSession = nil
         isActive = false
-        guard let session = currentWalkSession else { return }
+        return true
+    }
+
+    func endWalkAndNotify() -> Bool {
+        guard isActive, canSaveDuration, let session = currentWalkSession,
+              let context = session.managedObjectContext else { return false }
+        pauseWalk()
+        let previousEndType = session.endType
+        let previousHealthState = session.healthSyncState
+        let shouldSync = UserPreferences.shared.healthSyncEnabled && healthSyncService.isAvailable && session.hasMeasuredActivity
         session.endTime = Date()
-        guard !discard, session.isCompleteRecord else {
-            PersistenceController.shared.container.viewContext.delete(session)
-            PersistenceController.shared.save()
-            showArrivalSummary = false
-            return
+        session.endType = "completed"
+        session.healthSyncState = shouldSync ? HealthSyncState.pending.rawValue : nil
+        do {
+            try context.save()
+        } catch {
+            session.endTime = nil
+            session.endType = previousEndType
+            session.healthSyncState = previousHealthState
+            Log.error("Walk save failed: \(error)")
+            return false
         }
-        session.endType = showPoster ? "completed" : "interrupted"
-        session.healthSyncState = HealthSyncState.pending.rawValue
-        PersistenceController.shared.save()
-        Task {
+        isActive = false
+        if shouldSync {
             healthSyncStatus = HealthSyncState.pending.rawValue
-            await healthSyncService.sync(session: session)
-            healthSyncStatus = session.healthSyncState
+            Task {
+                await healthSyncService.sync(session: session)
+                if session.managedObjectContext != nil, !session.isDeleted {
+                    healthSyncStatus = session.healthSyncState
+                }
+            }
         }
-        showArrivalSummary = showPoster
+        showArrivalSummary = true
+        return true
     }
 
     // MARK: - Toggles
@@ -568,11 +599,23 @@ final class HUDViewModel: ObservableObject {
         // tick to recompute brightness. Snap to 10% steps so the HUD ring
         // advances one segment at a time and the torch follows the finger.
         lightEngine.setManualBrightness(snapped)
-        brightness = thermallyCapped(snapped)
-        sensorManager.setTorchLevel(brightness)
-        locationManager.currentTorchBrightness = brightness
+        applyTorchLevel(snapped)
     }
-    func resetToAutoBrightness() { lightEngine.resetManualBrightness() }
+
+    func resetToAutoBrightness() {
+        lightEngine.resetManualBrightness()
+        tick()
+    }
+
+    private func applyTorchLevel(_ requested: Double) {
+        let safeRequest = sensorManager.isOccluded ? 0 : requested
+        let capped = thermallyCapped(safeRequest)
+        if brightness != capped { brightness = capped }
+        let actual = sensorManager.setTorchLevel(capped)
+        if torchLevel != actual { torchLevel = actual }
+        isThermalNoticeVisible = actual != nil && capped < safeRequest
+        locationManager.currentTorchBrightness = actual ?? 0
+    }
 
     /// 热状态降档后的手电亮度：serious ≤ 0.6，critical ≤ 0.3。
     private func thermallyCapped(_ level: Double) -> Double {
@@ -606,7 +649,7 @@ final class HUDViewModel: ObservableObject {
     /// notice never claims a pocket torch-off when the torch was off for another
     /// reason (paused or daylight).
     var occlusionNoticeVisible: Bool {
-        isTorchOccluded && !isDaylight && brightness > 0
+        isTorchOccluded && wasLightingBeforeOcclusion
     }
 
     /// Factor shortfall proportions (ambient/posture/dark/moon/weather),

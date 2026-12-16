@@ -12,10 +12,10 @@ struct HUDButton: View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 15))
-                Text(label).font(.gloBody(10))
+                Text(label).font(.footnote).multilineTextAlignment(.center)
             }
             .foregroundColor(fg)
-            .frame(maxWidth: .infinity).padding(.vertical, 10)
+            .padding(.horizontal, 6).frame(maxWidth: .infinity, minHeight: 44)
             .background(bg)
             .cornerRadius(10)
             .overlay(border ? RoundedRectangle(cornerRadius: 10)

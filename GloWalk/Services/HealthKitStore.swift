@@ -48,29 +48,22 @@ final class HealthKitStore: HealthStoreProtocol {
             withMetadataKey: HealthWorkoutFactory.sessionIDMetadataKey,
             operatorType: .equalTo,
             value: sessionID)
-        let samples: [HKSample] = try await withCheckedThrowingContinuation { cont in
-            let query = HKSampleQuery(
-                sampleType: HKObjectType.workoutType(),
-                predicate: predicate,
-                limit: HKObjectQueryNoLimit,
-                sortDescriptors: nil) { _, results, error in
-                    if let error {
-                        cont.resume(throwing: error)
-                    } else {
-                        cont.resume(returning: results ?? [])
+        var failure: Error?
+        for type in Self.writeTypes {
+            do {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    healthStore.deleteObjects(of: type, predicate: predicate) { success, _, error in
+                        if success {
+                            continuation.resume()
+                        } else {
+                            continuation.resume(throwing: error ?? HealthStoreError.deleteFailed)
+                        }
                     }
                 }
-            healthStore.execute(query)
-        }
-        guard !samples.isEmpty else { return }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            healthStore.delete(samples) { success, error in
-                if success {
-                    cont.resume()
-                } else {
-                    cont.resume(throwing: error ?? HealthStoreError.deleteFailed)
-                }
+            } catch {
+                failure = error
             }
         }
+        if let failure { throw failure }
     }
 }

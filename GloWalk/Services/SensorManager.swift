@@ -33,8 +33,8 @@ final class SensorManager: ObservableObject {
     private let brightExitThreshold = 0.55
     private var brightLatched = false
 
-    private let motionManager = CMMotionManager()
-    private let pedometer = CMPedometer()
+    private lazy var motionManager = CMMotionManager()
+    private lazy var pedometer = CMPedometer()
     /// Serial queue for AVCaptureSession start/stop — AVCaptureSession is not
     /// thread-safe and startRunning() blocks, so every session transition is
     /// serialized here to avoid concurrent start/stop races.
@@ -65,13 +65,13 @@ final class SensorManager: ObservableObject {
 
     func start() {
         startAmbientLightSampling()
-        startMotionUpdates()
-        startPedometer()
+        stepCount = 0
+        if CMPedometer.authorizationStatus() == .authorized { startAuthorizedMotion() }
         startProximityMonitoring()
     }
 
-    func stop() {
-        turnOffTorch()
+    func stop() -> Double? {
+        let finalTorchLevel = setTorchLevel(0)
         exposureRefreshTimer?.invalidate()
         exposureRefreshTimer = nil
         backDelegate = nil
@@ -98,19 +98,27 @@ final class SensorManager: ObservableObject {
         }
         captureSession = nil
         captureDevice = nil
-        motionManager.stopDeviceMotionUpdates()
-        pedometerEpoch += 1
-        pedometer.stopUpdates()
+        if motionRunning {
+            motionManager.stopDeviceMotionUpdates()
+            motionRunning = false
+        }
+        if pedometerRunning {
+            pedometerEpoch += 1
+            pedometer.stopUpdates()
+            pedometerRunning = false
+        }
+        return finalTorchLevel
     }
 
     // MARK: - Torch Control
 
-    func setTorchLevel(_ level: Double) {
+    @discardableResult
+    func setTorchLevel(_ level: Double) -> Double? {
         let clamped = min(max(level, 0.0), 1.0)
         // 热状态降档（serious/critical）是手电输出上限，防手机过热。
         let capped = TorchThermalPolicy.cappedLevel(clamped,
                                                     thermalState: ProcessInfo.processInfo.thermalState)
-        _setTorchDirect(capped)
+        return setTorchDirect(capped)
     }
 
     /// Pause/resume the back-camera connection. Disabling stops frame delivery
@@ -136,32 +144,20 @@ final class SensorManager: ObservableObject {
         AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
     }
 
-    /// Set torch directly on device (works even when session is interrupted).
-    /// In background, iOS may still kill the torch — this is a best-effort approach.
-    private func _setTorchDirect(_ level: Double) {
-        guard let device = torchDevice, device.hasTorch, device.isTorchAvailable else { return }
+    private func setTorchDirect(_ level: Double) -> Double? {
+        guard let device = torchDevice, device.hasTorch, device.isTorchAvailable else { return nil }
         do {
             try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
             if level < 0.01 {
                 device.torchMode = .off
-            } else {
+            } else if !device.isTorchActive || abs(Double(device.torchLevel) - level) > 0.005 {
                 try device.setTorchModeOn(level: Float(level))
             }
-            device.unlockForConfiguration()
+            return device.isTorchActive ? Double(device.torchLevel) : 0
         } catch {
             Log.error("Torch error: \(error)")
-        }
-    }
-
-    private func turnOffTorch() {
-        // Torch control is independent of the ambient camera — always the back device.
-        guard let device = torchDevice, device.hasTorch, device.isTorchAvailable else { return }
-        do {
-            try device.lockForConfiguration()
-            device.torchMode = .off
-            device.unlockForConfiguration()
-        } catch {
-            Log.error("Torch off error: \(error)")
+            return nil
         }
     }
 
@@ -334,8 +330,8 @@ final class SensorManager: ObservableObject {
         backGroundLuminance = sample.roi
     }
 
-    private func startAmbientLightSampling() {
-        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+    func startAmbientLightSampling() {
+        guard captureSession == nil, AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             return
         }
 
@@ -619,8 +615,13 @@ final class SensorManager: ObservableObject {
 
     // MARK: - Motion
 
-    private func startMotionUpdates() {
-        guard motionManager.isDeviceMotionAvailable else { return }
+    private var motionRunning = false
+
+    func startAuthorizedMotion() {
+        guard CMPedometer.authorizationStatus() == .authorized else { return }
+        startPedometer()
+        guard !motionRunning, motionManager.isDeviceMotionAvailable else { return }
+        motionRunning = true
         motionManager.deviceMotionUpdateInterval = 0.1
         motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
             guard let motion = motion else { return }
@@ -641,16 +642,25 @@ final class SensorManager: ObservableObject {
 
     private var pedometerEpoch = 0
 
-    private func startPedometer() {
+    var onStepAuthorizationChanged: (() -> Void)?
+    private var pedometerRunning = false
+
+    func startPedometer() {
+        guard !pedometerRunning, CMPedometer.isStepCountingAvailable() else { return }
+        pedometerRunning = true
         pedometerEpoch += 1
         let epoch = pedometerEpoch
         stepCount = 0
-        guard CMPedometer.isStepCountingAvailable() else { return }
         pedometer.startUpdates(from: Date()) { [weak self] data, _ in
-            guard let data = data else { return }
+            let steps = data?.numberOfSteps.intValue
             Task { @MainActor in
                 guard let self, self.pedometerEpoch == epoch else { return }
-                self.stepCount = data.numberOfSteps.intValue
+                if let steps {
+                    self.stepCount = steps
+                } else if CMPedometer.authorizationStatus() != .authorized {
+                    self.pedometerRunning = false
+                }
+                self.onStepAuthorizationChanged?()
             }
         }
     }

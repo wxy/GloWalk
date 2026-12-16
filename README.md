@@ -24,9 +24,9 @@
 - **Adaptive Walking Light** — Rear-camera feedback controls the torch where available, with a factor model as fallback. Manual adjustments remain in your control.
 
     > **随行自适应照明** — 后摄反馈可用时由闭环控制，否则使用因素模型；手动调光由你掌握。
-- **Apple Health Sync** — With your permission, completed walks are written to the Health app as full workout records: steps, distance, and active duration. Write-only — GloWalk never reads your health data, and nothing leaves your device.
+- **Apple Health Sync** — With your permission, completed walks are written to the Health app as full workout records: steps, distance, and active duration. GloWalk only looks up data it wrote when you ask to delete the matching Health records. Health data stays on your device.
 
-    > **Apple 健康同步** — 经你授权后，完成的步行会以完整运动记录（步数、距离和有效时长）写入「健康」App；仅写入、不读取，健康数据不出设备
+    > **Apple 健康同步** — 经你授权后，完成的步行会以完整运动记录（步数、距离和有效时长）写入「健康」App；在你选择删除对应的健康记录时，应用只查询自身写入的数据。健康数据不出设备
 - **Drag-to-Adjust Brightness** — Drag the glow circle up or down through ten discrete levels and release to keep it, or drag all the way down to the brightness bars to turn the torch fully off.
 
     > **拖动调光** — 拖动中央光晕在十档亮度间调节，松手停留在所选档位；拖到最下方亮度条可完全关闭手电

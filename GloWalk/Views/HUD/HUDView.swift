@@ -161,9 +161,10 @@ struct HUDView: View {
     @State private var showEndConfirmation = false
     @State private var lastInteraction = Date()
     @State private var isQuiet = false
-    @State private var isPressing = false
-    @State private var holdProgress: CGFloat = 0
-    @State private var ignoreTapUntil = Date.distantPast
+    @State private var holdStartedAt: Date?
+    private let pauseHoldDuration = 0.6
+    private let pauseProgressDelay = 0.15
+    private let glowDragThreshold: CGFloat = 8
     private let idleTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var hasNotice: Bool {
@@ -330,7 +331,7 @@ struct HUDView: View {
         .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in wakeControls() })
         .onReceive(idleTimer) { now in
             let quiet = !voiceOverEnabled && !viewModel.isPaused
-                && !isDragging && !isPressing && !showSettings && !showEndConfirmation
+                && !isDragging && holdStartedAt == nil && !showSettings && !showEndConfirmation
                 && now.timeIntervalSince(lastInteraction) >= 12
             if quiet != isQuiet {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.8)) { isQuiet = quiet }
@@ -384,7 +385,7 @@ struct HUDView: View {
 
     // MARK: - Status Row
 
-    /// 中央光晕：拖动调亮度（位置映射，松手停留），单击恢复自动，双击结束步行。
+    /// 中央光晕：拖动调亮度，长按暂停，单击继续或恢复自动，双击结束。
     private var centralGlow: some View {
         ZStack {
             GlowCircleView(brightness: viewModel.brightness,
@@ -392,39 +393,47 @@ struct HUDView: View {
                           isPaused: viewModel.isPaused,
                           isDragging: isDragging,
                           isResting: isQuiet)
+                .overlay {
+                    GlowPressArea(
+                        holdDuration: pauseHoldDuration,
+                        movementLimit: glowDragThreshold,
+                        onPressingChanged: { pressing in
+                            holdStartedAt = pressing ? Date() : nil
+                        },
+                        onHold: {
+                            guard !viewModel.isPaused, !isDragging else { return }
+                            viewModel.pauseWalk()
+                            Haptic.light()
+                        },
+                        onSingleTap: {
+                            wakeControls()
+                            if viewModel.isPaused {
+                                viewModel.resumeWalk()
+                                Haptic.light()
+                            } else if isManual {
+                                viewModel.resetToAutoBrightness()
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { dragOffset = 0 }
+                                Haptic.light()
+                            }
+                        },
+                        onDoubleTap: confirmEnd
+                    )
+                    .accessibilityHidden(true)
+                }
                 .offset(y: dragOffset)
                 .overlay {
-                    Circle().trim(from: 0, to: holdProgress)
-                        .stroke(Color.gloGold.opacity(0.8), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .frame(width: 104, height: 104)
-                        .rotationEffect(.degrees(-90))
+                    if let holdStartedAt, !viewModel.isPaused, !isDragging {
+                        TimelineView(.animation) { context in
+                            let elapsed = context.date.timeIntervalSince(holdStartedAt)
+                            let progress = (elapsed - pauseProgressDelay) / (pauseHoldDuration - pauseProgressDelay)
+                            let trim = reduceMotion ? (progress > 0 ? 1.0 : 0.0) : min(max(progress, 0), 1)
+                            Circle().trim(from: 0, to: trim)
+                                .stroke(Color.gloGold.opacity(0.8), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                .frame(width: 104, height: 104)
+                                .rotationEffect(.degrees(-90))
+                        }
                         .offset(y: dragOffset)
                         .allowsHitTesting(false)
-                }
-                .onLongPressGesture(minimumDuration: 0.6, maximumDistance: 10, pressing: { pressing in
-                    isPressing = pressing
-                    if pressing && !viewModel.isPaused {
-                        wakeControls()
-                        withAnimation(reduceMotion ? nil : .linear(duration: 0.6)) { holdProgress = 1 }
-                    } else { holdProgress = 0 }
-                }, perform: {
-                    guard !viewModel.isPaused else { return }
-                    ignoreTapUntil = Date().addingTimeInterval(0.4)
-                    viewModel.pauseWalk()
-                    Haptic.light()
-                })
-                .onTapGesture(count: 2) {
-                    guard Date() >= ignoreTapUntil else { return }
-                    confirmEnd()
-                }
-                .onTapGesture(count: 1) {
-                    guard Date() >= ignoreTapUntil else { return }
-                    wakeControls()
-                    if viewModel.isPaused { viewModel.resumeWalk(); Haptic.light() }
-                    else if isManual {
-                        viewModel.resetToAutoBrightness()
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { dragOffset = 0 }
-                        Haptic.light()
                     }
                 }
                 .accessibilityElement(children: .ignore)
@@ -436,7 +445,7 @@ struct HUDView: View {
 
         }
         .gesture(
-            DragGesture(minimumDistance: 8)
+            DragGesture(minimumDistance: glowDragThreshold)
                 .onChanged { v in
                     guard !viewModel.isPaused else { return }
                     wakeControls()

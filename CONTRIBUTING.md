@@ -82,7 +82,7 @@ the body to explain *why* the change is needed, not just *what* it does.
 
 ## Building and testing
 
-The project uses Xcode. From the command line:
+Build and test the iOS app locally on a Mac with Xcode. GitHub Actions runs the pull request checks above.
 
 ```sh
 # Build (Debug)

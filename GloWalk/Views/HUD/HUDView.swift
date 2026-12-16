@@ -1,4 +1,6 @@
 import SwiftUI
+import Combine
+import CoreMotion
 
 /// 手动亮度拖动的纯逻辑：拖动位置从屏幕顶部（10 格 = 全亮）线性映射到
 /// 下方亮度进度条位置（0 格 = 关闭闪光灯），一格一档。
@@ -61,44 +63,15 @@ struct HUDView: View {
         return hour >= 18 || hour < 6
     }
 
-    /// Unified system notice bar at the top of the screen. Shows the
-    /// highest-priority notice: camera denied (tap → Settings) > occlusion
-    /// (torch off in pocket) > bright daylight (torch off). Reserves its height
-    /// so the layout doesn't jump when a notice appears.
+    @ViewBuilder
     private var topNoticeBar: some View {
-        let active = viewModel.cameraDeniedForAmbient
-            || viewModel.occlusionNoticeVisible
-            || viewModel.isThermalNoticeVisible
-            || viewModel.isDaylight
-        return VStack(spacing: 0) {
-            if viewModel.cameraDeniedForAmbient {
-                Button(action: {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "camera.fill").font(.gloBody(11))
-                        Text(L10n.hudCameraDenied).font(.gloBody(11))
-                        Image(systemName: "chevron.right").font(.gloBody(9))
-                    }
-                    .foregroundColor(.gloAmber)
-                    .padding(.vertical, 5).padding(.horizontal, 14)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.gloAmber.opacity(0.12)))
-                }
-            } else if viewModel.occlusionNoticeVisible {
-                // Only claim "torch off in pocket" when the torch was actually on
-                // and the screen was dimmed — never when paused or in daylight.
-                noticeRow(icon: "exclamationmark.triangle.fill", text: L10n.hudOccluded)
-            } else if viewModel.isThermalNoticeVisible {
-                noticeRow(icon: "thermometer.medium", text: L10n.hudThermalNotice)
-            } else if viewModel.isDaylight {
-                noticeRow(icon: "sun.max.fill", text: L10n.hudDaylight)
-            }
+        if viewModel.occlusionNoticeVisible {
+            noticeRow(icon: "exclamationmark.triangle.fill", text: L10n.hudOccluded)
+        } else if viewModel.isThermalNoticeVisible {
+            noticeRow(icon: "thermometer.medium", text: L10n.hudThermalNotice)
+        } else if viewModel.isDaylight {
+            noticeRow(icon: "sun.max.fill", text: L10n.hudDaylight)
         }
-        .frame(height: 30, alignment: .top)
-        .padding(.top, 8)
-        .animation(.easeInOut(duration: 0.25), value: active)
     }
 
     private func noticeRow(icon: String, text: LocalizedStringKey) -> some View {
@@ -157,6 +130,8 @@ struct HUDView: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @State private var showEndConfirmation = false
     @State private var lastInteraction = Date()
@@ -166,11 +141,6 @@ struct HUDView: View {
     private let pauseProgressDelay = 0.15
     private let glowDragThreshold: CGFloat = 8
     private let idleTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-
-    private var hasNotice: Bool {
-        viewModel.cameraDeniedForAmbient || viewModel.occlusionNoticeVisible
-            || viewModel.isThermalNoticeVisible || viewModel.isDaylight
-    }
 
     private func wakeControls() {
         lastInteraction = Date()
@@ -182,13 +152,13 @@ struct HUDView: View {
         showEndConfirmation = true
     }
 
-    private func finishWalk() {
-        if viewModel.canSaveWalk {
-            isEnding = true
-            viewModel.endWalkAndNotify()
-        } else {
-            viewModel.discardZeroStepWalk()
+    private func finishWalk(save: Bool) {
+        if save {
+            showSaveError = !viewModel.endWalkAndNotify()
+        } else if viewModel.discardWalk() {
             goToHistory()
+        } else {
+            showSaveError = true
         }
     }
 
@@ -200,9 +170,10 @@ struct HUDView: View {
         if viewModel.isPaused { return LocalizedStringKey("walk.paused") }
         return LocalizedStringKey(isManual ? "walk.holdHintManual" : "walk.holdHint")
     }
-    @State private var isEnding = false
     @State private var showSettings = false
-    @State private var isEndingZeroStep = false
+    @State private var showDetails = false
+    @State private var showSaveError = false
+    @State private var sliderBrightness = 0.0
     /// 拖动时中心图标的垂直跟随偏移；松手后停留在所选亮度档位。
     @State private var dragOffset: CGFloat = 0
     /// 当前是否正在拖动（用于在开始瞬间锚定图标的起始中心）。
@@ -217,110 +188,69 @@ struct HUDView: View {
     @State private var barsY: CGFloat?
     /// 图标半径的一半（90pt 图标 → 45pt），把"边缘不越界"换算成"中心限制"。
     private let iconHalfHeight: CGFloat = 45
-    @State private var hasShownCameraAlert = false
-    @State private var showCameraDeniedAlert = false
 
     var body: some View {
         ZStack {
-            // Always pure black. In bright daylight the foreground is brightened
-            // via uiBrightnessBoost, but the background stays black — a lighter
-            // surface would clash with the walk-data row and wash out the icon
-            // outlines, while black keeps every element in one consistent tone.
             Color.gloBlack.ignoresSafeArea()
-
-            // Poster-style sun/moon backdrop behind everything.
             celestialBackdrop
 
-            // Top area — camera denied warning + moon phase decoration
-            VStack(spacing: 0) {
-                // Walk-independent controls — very top right, not in the moon row.
-                HStack {
-                    Spacer()
-                    Button(action: {
-                        wakeControls()
-                        if viewModel.isPaused { viewModel.resumeWalk() } else { viewModel.pauseWalk() }
-                    }) {
-                        Image(systemName: viewModel.isPaused ? "play.fill" : "pause.fill")
-                            .frame(width: 44, height: 44)
+            VStack(spacing: 8) {
+                VStack(spacing: 4) {
+                    controls
+                    VStack(spacing: 3) {
+                        Text(LocalizedStringKey(viewModel.isPaused ? "walk.statePaused" : "walk.recording"))
+                        Text(torchStatus)
                     }
-                    .accessibilityLabel(Text(LocalizedStringKey(viewModel.isPaused ? "walk.resume" : "walk.pause")))
-                    Button(action: confirmEnd) {
-                        Image(systemName: "stop.fill").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel(Text("walk.end"))
-                    Button(action: { goToHistory() }) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 16))
-                            .foregroundColor(.gloGold.opacity(0.7))
-                    }
-                    .padding(.horizontal, 8)
-                    Button(action: { showSettings = true }) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 16))
-                            .foregroundColor(.gloGold.opacity(0.7))
-                    }
-                    .padding(.trailing, 16)
+                    .font(.footnote)
+                    .foregroundColor(.gloGold)
+                    .multilineTextAlignment(.center)
+                    .accessibilityElement(children: .combine)
+                    topNoticeBar
                 }
-                .foregroundColor(.gloGold)
-                .opacity(isQuiet ? 0 : 1)
-                .allowsHitTesting(!isQuiet)
-                .padding(.top, 12)
-                .background(
+                .padding(.horizontal, 16)
+                .background {
                     GeometryReader { geo in
                         Color.clear.preference(key: TopControlsMaxYKey.self,
                                                value: geo.frame(in: .global).maxY)
                     }
-                )
+                }
 
-                // Unified system notice bar — camera denied / occlusion / daylight
-                topNoticeBar
-                    .opacity(isQuiet ? 0 : 1)
-                Spacer()
-            }
-
-            VStack(spacing: 0) {
-                Spacer()
-
-                // Central glow — double-tap to end；槽位静止，内容随拖动移动。
+                Spacer(minLength: 0)
                 centralGlow
-                Text(walkHintKey)
-                    .font(.gloBody(12))
-                    .foregroundColor(.gloGold.opacity(viewModel.isPaused ? 0.8 : 0.5))
-                    .opacity(isQuiet ? 0 : 1)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 8)
-                // Constellation path — poster-sized band, fixed space (no layout jump)
-                ConstellationPathView(
-                    points: viewModel.pathPoints,
-                    isActive: viewModel.isActive && !viewModel.isPaused && !isQuiet && viewModel.pathPoints.count >= 2,
-                    stepCount: viewModel.stepCount
-                )
-                .frame(height: 170)
-                .padding(.horizontal, 32)
-                .opacity(viewModel.pathPoints.count >= 2 && !isQuiet ? 0.7 : 0)
+                if !textSize.isAccessibilitySize {
+                    Text(walkHintKey)
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                        .foregroundColor(.gloGold.opacity(0.9))
+                        .padding(.horizontal, 16)
+                        .opacity(isQuiet ? 0 : 1)
+                        .accessibilityHidden(isQuiet)
+                    if viewModel.pathPoints.count >= 2 {
+                        ConstellationPathView(
+                            points: viewModel.pathPoints,
+                            isActive: viewModel.isActive && !viewModel.isPaused && !isQuiet,
+                            stepCount: viewModel.stepCount
+                        )
+                        .frame(height: 105)
+                        .padding(.horizontal, 32)
+                        .opacity(isQuiet ? 0 : 0.7)
+                    }
+                }
+                Spacer(minLength: 0)
 
-                Spacer().frame(height: 12)
-
-                // Brightness progress lines directly above the factor row so
-                // the levels and the factor deductions read as one unit.
                 brightnessProgressLines
                     .opacity(isQuiet ? 0 : 1)
+                    .accessibilityHidden(true)
 
-                // Status row + bottom bar — tight grouping
-                topStatusRow.opacity(isQuiet ? 0 : 1).allowsHitTesting(!isQuiet)
-
-                // Thin divider
-                Rectangle()
-                    .fill(Color.gloGold.opacity(0.10))
-                    .frame(height: 0.5)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 4)
-                    .opacity(isQuiet ? 0 : 1)
-
-                // Bottom bar — flush with screen bottom
-                bottomBar.opacity(isQuiet ? 0 : 1)
+                Button {
+                    wakeControls()
+                    sliderBrightness = viewModel.lightEngine.targetBrightness
+                    showDetails = true
+                } label: {
+                    Label("walk.details", systemImage: "slider.horizontal.3")
+                        .frame(minHeight: 44)
+                }
+                .foregroundColor(.gloGold)
             }
         }
         .gloWalkHUD()
@@ -331,56 +261,156 @@ struct HUDView: View {
         .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in wakeControls() })
         .onReceive(idleTimer) { now in
             let quiet = !voiceOverEnabled && !viewModel.isPaused
-                && !isDragging && holdStartedAt == nil && !showSettings && !showEndConfirmation
+                && !isDragging && holdStartedAt == nil && !showSettings && !showDetails && !showEndConfirmation
                 && now.timeIntervalSince(lastInteraction) >= 12
             if quiet != isQuiet {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.8)) { isQuiet = quiet }
             }
         }
         .onChange(of: viewModel.isPaused) { _ in wakeControls() }
-        .onChange(of: hasNotice) { _ in wakeControls() }
         .confirmationDialog("walk.endTitle", isPresented: $showEndConfirmation, titleVisibility: .visible) {
-            Button(LocalizedStringKey(viewModel.canSaveWalk ? "walk.endSave" : "walk.endDiscard"), role: .destructive) { finishWalk() }
+            if viewModel.canSaveWalk {
+                Button("walk.endSave") { finishWalk(save: true) }
+            } else {
+                if viewModel.canSaveDuration {
+                    Button("walk.saveDuration") { finishWalk(save: true) }
+                }
+                Button("walk.endDiscard", role: .destructive) { finishWalk(save: false) }
+            }
             Button("walk.keepWalking", role: .cancel) { wakeControls() }
         } message: {
-            Text(LocalizedStringKey(viewModel.canSaveWalk ? "walk.endMessage" : "walk.incomplete"))
-        }
-        // Loading overlay when ending walk
-        .overlay {
-            if (isEnding || isEndingZeroStep) && !viewModel.showArrivalSummary {
-                ZStack {
-                    Color.black.opacity(0.6).ignoresSafeArea()
-                    VStack(spacing: 16) {
-                        ProgressView().tint(.gloGold).scaleEffect(1.5)
-                        Text(isEndingZeroStep ? L10n.hudZeroStep : L10n.hudDrawing)
-                            .font(.gloBody(14)).foregroundColor(.gloGold.opacity(0.7))
-                    }
-                }
+            if viewModel.hasRoute && viewModel.canSaveWalk {
+                Text("walk.endMessage")
+            } else {
+                Text("walk.statsOnly")
             }
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsView()
+        .alert("walk.saveFailed", isPresented: $showSaveError) {
+            Button(L10n.settingsDone, role: .cancel) {}
         }
+        .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showDetails) { walkDetails }
         .fullScreenCover(isPresented: $viewModel.showArrivalSummary) {
             ArrivalSummaryView(viewModel: viewModel, onComplete: goToHistory)
-                .transition(.opacity.combined(with: .scale(scale: 0.95)))
         }
-        .onChange(of: viewModel.cameraDeniedForAmbient) { denied in
-            if denied && !hasShownCameraAlert {
-                hasShownCameraAlert = true
-                showCameraDeniedAlert = true
+    }
+
+    private var controls: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            Button {
+                wakeControls()
+                if viewModel.isPaused { viewModel.resumeWalk() } else { viewModel.pauseWalk() }
+            } label: {
+                Image(systemName: viewModel.isPaused ? "play.fill" : "pause.fill")
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
+            .accessibilityLabel(Text(LocalizedStringKey(viewModel.isPaused ? "walk.resume" : "walk.pause")))
+            Button(action: confirmEnd) {
+                Image(systemName: "stop.fill").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(Text("walk.end"))
+            Button(action: goToHistory) {
+                Image(systemName: "clock.arrow.circlepath").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(Text(L10n.historyTitle))
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(Text(L10n.settingsTitle))
         }
-        .alert(L10n.hudCameraDeniedTitle, isPresented: $showCameraDeniedAlert) {
-            Button(L10n.hudCameraDeniedSettings) {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
+        .font(.system(size: 18))
+        .foregroundColor(.gloGold)
+    }
+
+    private var torchStatus: LocalizedStringKey {
+        guard let level = viewModel.torchLevel else { return LocalizedStringKey("walk.lightUnavailable") }
+        return LocalizedStringKey(level > 0 ? "walk.lightOn" : "walk.lightOff")
+    }
+
+    private var walkDetails: some View {
+        NavigationView {
+            Form {
+                Section {
+                    Slider(value: $sliderBrightness, in: 0...1, step: 0.1)
+                        .accessibilityLabel(Text("walk.brightness"))
+                        .accessibilityValue(Text(sliderBrightness, format: .percent))
+                        .onChange(of: sliderBrightness) { level in
+                            viewModel.setManualBrightness(level)
+                            if let frame = glowSlotFrame, let top = topControlsMaxY, let bottom = barsY {
+                                dragOffset = BrightnessDrag.slotY(
+                                    segment: BrightnessDrag.segment(brightness: level),
+                                    topY: top + iconHalfHeight, bottomY: bottom - iconHalfHeight
+                                ) - frame.midY
+                            }
+                        }
+                    if isManual {
+                        Button("walk.restoreAuto") {
+                            viewModel.resetToAutoBrightness()
+                            dragOffset = 0
+                        }
+                    }
+                } header: { Text("walk.brightness") }
+                .disabled(viewModel.isPaused)
+
+                Section {
+                    let cameraStatus = viewModel.cameraAuthorization
+                    if cameraStatus != .authorized {
+                        Text(L10n.privacyItem1).font(.footnote)
+                        Button("walk.enableAuto") {
+                            if cameraStatus == .notDetermined {
+                                Task { await viewModel.enableAutomaticLighting() }
+                            } else { openAppSettings() }
+                        }
+                    }
+                    let locationStatus = viewModel.locationManager.authorizationStatus
+                    if !viewModel.locationManager.hasAuthorization {
+                        if UserPreferences.shared.weatherEnabled { Text(L10n.privacyItem2).font(.footnote) }
+                        Button("walk.enableRoute") {
+                            if locationStatus == .notDetermined {
+                                viewModel.locationManager.requestAuthorization()
+                            } else { openAppSettings() }
+                        }
+                    } else if viewModel.isEstimatingDistance {
+                        Text("walk.routeEstimated")
+                    } else if let accuracy = viewModel.gpsAccuracyLabel {
+                        Text(accuracy)
+                    } else {
+                        Text("walk.searchingLocation")
+                    }
+                    let motionStatus = viewModel.motionAuthorization
+                    if CMPedometer.isStepCountingAvailable() && motionStatus != .authorized {
+                        Button("walk.enableSteps") {
+                            if motionStatus == .notDetermined { viewModel.enableSteps() }
+                            else { openAppSettings() }
+                        }
+                        .disabled(viewModel.isPaused && motionStatus == .notDetermined)
+                    }
+                    Text("🦶 \(viewModel.stepCount)\(L10n.hudUnitSteps)")
+                    Text(viewModel.elapsedDistance)
+                    Text("⏱ \(viewModel.elapsedMinutes)\(L10n.hudUnitMinutes)")
+                    if viewModel.batteryPercentage >= 0 {
+                        Text("🔋 \(viewModel.batteryPercentage)%")
+                    }
+                }
+                Section {
+                    topStatusRow
+                    weatherServiceLabel
                 }
             }
-            Button(L10n.hudCameraDeniedDismiss, role: .cancel) {}
-        } message: {
-            Text(L10n.hudCameraDeniedMessage)
+            .navigationTitle("walk.details")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(L10n.settingsDone) { showDetails = false }
+                }
+            }
         }
+        .preferredColorScheme(.dark)
+        .tint(.gloGold)
+    }
+
+    private func openAppSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
     }
 
     // MARK: - Status Row
@@ -393,6 +423,7 @@ struct HUDView: View {
                           isPaused: viewModel.isPaused,
                           isDragging: isDragging,
                           isResting: isQuiet)
+                .frame(height: textSize.isAccessibilitySize ? 160 : 240)
                 .overlay {
                     GlowPressArea(
                         holdDuration: pauseHoldDuration,
@@ -473,7 +504,7 @@ struct HUDView: View {
                                                          topOffset: topBound - glowCenter,
                                                          bottomOffset: bottomBound - glowCenter)
                     let newLevel = BrightnessDrag.level(segment: segment)
-                    if !isManual || abs(newLevel - viewModel.brightness) > 0.001 {
+                    if !isManual || abs(newLevel - viewModel.lightEngine.targetBrightness) > 0.001 {
                         viewModel.setManualBrightness(newLevel)
                         Haptic.selection()
                     }
@@ -487,7 +518,7 @@ struct HUDView: View {
                     let glowCenter = slotFrame.midY
                     let topBound = (topControlsMaxY ?? slotFrame.minY) + iconHalfHeight
                     let bottomBound = (barsY ?? UIScreen.main.bounds.height * 0.82) - iconHalfHeight
-                    let segment = BrightnessDrag.segment(brightness: viewModel.brightness)
+                    let segment = BrightnessDrag.segment(brightness: viewModel.lightEngine.targetBrightness)
                     let slot = BrightnessDrag.slotY(segment: segment,
                                                     topY: topBound, bottomY: bottomBound)
                     // 松手停在所选档位，不再回弹。
@@ -521,7 +552,7 @@ struct HUDView: View {
                          manual: false)
                 .frame(height: 9, alignment: .bottom)
             // 手电亮度在手动模式下锁定为手动值，灰色标识手动状态。
-            progressLine(value: viewModel.brightness,
+            progressLine(value: viewModel.torchLevel ?? 0,
                          fillColor: Color.gloTorchCore,
                          glyph: "flashlight.on.fill",
                          shares: viewModel.factorShares,
@@ -638,36 +669,18 @@ struct HUDView: View {
 
     /// 5-factor row weighted by influence: ambient 40%, rest 15% each
     private var topStatusRow: some View {
-        GeometryReader { geo in
-            // Reserve the 4 inter-factor gaps (4 × 3pt) so the factors fill the
-            // row exactly — otherwise the content overflows by 12pt and the
-            // right margin collapses (left looks wider).
-            let slot = geo.size.width - 12
-            HStack(spacing: 3) {
-                factorCol(FactorCell(icon: "eye.fill", label: ambientLabel,
-                                      delta: ambDelta, active: ambActive, id: "ambient"),
-                          manual: viewModel.lightEngine.isManual)
-                    .frame(width: slot * 0.40)
-                factorCol(FactorCell(icon: "iphone", label: L10n.factorPosture,
-                                      delta: posDelta, active: posActive, id: "posture"),
-                          manual: viewModel.lightEngine.isManual)
-                    .frame(width: slot * 0.15)
-                factorCol(FactorCell(icon: "moon.zzz.fill", label: L10n.factorDark,
-                                      delta: darkDelta, active: darkActive, id: "dark"),
-                          manual: viewModel.lightEngine.isManual)
-                    .frame(width: slot * 0.15)
-                factorCol(FactorCell(icon: "moon.fill", label: moonLabel,
-                                      delta: moonDelta, active: moonActive, id: "moon"),
-                          manual: viewModel.lightEngine.isManual)
-                    .frame(width: slot * 0.15)
-                factorCol(FactorCell(icon: "cloud.fill", label: weatherLabel,
-                                      delta: weatherDelta, active: weatherActive, id: "weather"),
-                          manual: viewModel.lightEngine.isManual)
-                    .frame(width: slot * 0.15)
+        let cells = [
+            FactorCell(icon: "eye.fill", label: ambientLabel, delta: ambDelta, active: ambActive, id: "ambient"),
+            FactorCell(icon: "iphone", label: L10n.factorPosture, delta: posDelta, active: posActive, id: "posture"),
+            FactorCell(icon: "moon.zzz.fill", label: L10n.factorDark, delta: darkDelta, active: darkActive, id: "dark"),
+            FactorCell(icon: "moon.fill", label: moonLabel, delta: moonDelta, active: moonActive, id: "moon"),
+            FactorCell(icon: "cloud.fill", label: weatherLabel, delta: weatherDelta, active: weatherActive, id: "weather")
+        ]
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: textSize.isAccessibilitySize ? 240 : 90))]) {
+            ForEach(cells, id: \.id) { cell in
+                factorCol(cell, manual: isManual)
             }
         }
-        .frame(height: 38)
-        .padding(.horizontal, 12)
     }
 
     private func factorCol(_ cell: FactorCell, manual: Bool) -> some View {
@@ -676,8 +689,8 @@ struct HUDView: View {
         return Button(action: { viewModel.toggleFactor(id: cell.id) }) {
             VStack(spacing: 1) {
                 Text(cell.label)
-                    .font(.gloBody(9))
-                    .lineLimit(1)
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
                     .foregroundColor(manual ? .white.opacity(0.35)
                                             : (cell.active ? .white : .white.opacity(min(0.3 * boost, 0.7))))
                 HStack(spacing: 2) {
@@ -696,7 +709,7 @@ struct HUDView: View {
                                         : (cell.delta != 0 ? .gloAmber : .white.opacity(min(0.25 * boost, 0.6))))
             }
             .padding(.vertical, 3)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .background(
                 RoundedRectangle(cornerRadius: 6)
                     .fill(manual ? Color.gray.opacity(0.10)
@@ -730,7 +743,7 @@ struct HUDView: View {
     /// (below that, the raw reading maps to fairly-bright / dim / dark). Without
     /// camera permission there is no reading, so the descriptor is omitted.
     private var ambientLabel: String {
-        guard !viewModel.cameraDeniedForAmbient else { return L10n.factorAmbient }
+        guard viewModel.cameraAuthorization == .authorized else { return L10n.factorAmbient }
         return "\(L10n.factorAmbient) · \(L10n.ambientBrightnessLabel(viewModel.sensorManager.ambientLightLevel, isDaylight: viewModel.isDaylight))"
     }
 
@@ -752,62 +765,6 @@ struct HUDView: View {
     }
     private func factorActive(_ id: String) -> Bool {
         viewModel.factorCards.first(where: { $0.id == id })?.isActive ?? true
-    }
-
-    // MARK: - Bottom Bar
-
-    private var bottomBar: some View {
-        // Six fixed-width cells at 16% each (96% total) with a 2% margin on each
-        // side. Fixed widths (not .frame(maxWidth: .infinity)) can't expand and
-        // overflow, so the row settles on first render; long text scales down.
-        GeometryReader { geo in
-            // Five stats at 16% each + the weather cell at 20% (the remaining 4%)
-            // so longer provider names like "Open-Meteo" fit without shrinking.
-            let cell = geo.size.width * 0.16
-            let weatherCell = geo.size.width * 0.20
-            HStack(spacing: 0) {
-                // Uniform cell height so the GPS icon and the weather placeholder
-                // line up with the plain-text cells. Emoji is followed by a space
-                // so the icon and value have a small consistent gap.
-                Text("🦶 \(viewModel.stepCount)\(L10n.hudUnitSteps)")
-                    .frame(width: cell, height: 16, alignment: .center)
-                Text("📏 \(viewModel.elapsedDistance)")
-                    .frame(width: cell, height: 16, alignment: .center)
-                Text("⏱ \(viewModel.elapsedMinutes)\(L10n.hudUnitMinutes)")
-                    .frame(width: cell, height: 16, alignment: .center)
-                Text(viewModel.batteryPercentage < 0 ? "🔋 —" : "🔋 \(viewModel.batteryPercentage)%")
-                    .frame(width: cell, height: 16, alignment: .center)
-                gpsIndicator
-                    .frame(width: cell, height: 16, alignment: .center)
-                weatherServiceLabel
-                    .frame(width: weatherCell, height: 16, alignment: .center)
-            }
-            .font(.gloMono(10))
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .foregroundColor(.gloGold.opacity(min(0.55 * viewModel.uiBrightnessBoost, 1.0)))
-        }
-        .frame(height: 38)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 2)
-        .padding(.top, 6)
-        .background(Color.black.opacity(0.6))
-    }
-
-    /// GPS signal-quality indicator: arrow rotates with the compass heading;
-    /// its color reflects fix accuracy (green good / yellow marginal / red weak
-    /// or no fix), with an optional ±m readout.
-    private var gpsIndicator: some View {
-        HStack(spacing: 4) {
-            Image(systemName: viewModel.gpsActive ? "location.north.line.fill" : "location.slash")
-                .font(.system(size: 10))  // match the row's 10pt text height
-                .foregroundColor(viewModel.gpsQualityColor)
-                .rotationEffect(.degrees(viewModel.gpsActive ? viewModel.currentHeading : 0))
-            if let acc = viewModel.gpsAccuracyLabel {
-                Text(acc)
-                    .foregroundColor(viewModel.gpsQualityColor.opacity(0.8))
-            }
-        }
     }
 
     // MARK: - Weather Provider Label

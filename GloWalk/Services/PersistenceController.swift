@@ -26,15 +26,15 @@ final class PersistenceController: ObservableObject {
         }
     }
 
-    /// Finish only complete checkpointed fragments after process termination.
-    /// Missing sensor data is never synthesized to make an incomplete walk pass.
+    /// Finish checkpointed fragments with measured activity after process termination.
+    /// An elapsed-only walk is saved only by the person ending it.
     func recoverInterruptedWalks() {
         guard !loadFailed else { return }
         let request: NSFetchRequest<WalkSession> = NSFetchRequest(entityName: "WalkSession")
         request.predicate = NSPredicate(format: "endTime == nil")
         do {
             for session in try container.viewContext.fetch(request) {
-                if session.isCompleteRecord, let checkpoint = session.lastCheckpoint {
+                if session.hasMeasuredActivity, let checkpoint = session.lastCheckpoint {
                     session.endTime = checkpoint
                     session.endType = "interrupted"
                     session.healthSyncState = HealthSyncState.pending.rawValue
@@ -44,6 +44,25 @@ final class PersistenceController: ObservableObject {
             }
             save()
         } catch { Log.error("Walk recovery failed: \(error)") }
+    }
+
+    func deleteHistory(objectIDs: [NSManagedObjectID]? = nil) async throws {
+        let context = container.newBackgroundContext()
+        try await context.perform {
+            let request: NSFetchRequest<WalkSession> = NSFetchRequest(entityName: "WalkSession")
+            let finished = NSPredicate(format: "endTime != nil")
+            if let objectIDs {
+                request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                    finished, NSPredicate(format: "SELF IN %@", objectIDs)
+                ])
+            } else {
+                request.predicate = finished
+            }
+            for session in try context.fetch(request) {
+                context.delete(session)
+            }
+            if context.hasChanges { try context.save() }
+        }
     }
 
     func save() {

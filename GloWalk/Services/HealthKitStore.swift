@@ -6,14 +6,12 @@ protocol HealthStoreProtocol {
     func authorizationStatus(for type: HKObjectType) -> HKAuthorizationStatus
     func requestAuthorization(toShare: Set<HKSampleType>, read: Set<HKObjectType>) async throws
     func save(workout: HKWorkout, samples: [HKQuantitySample], routeLocations: [CLLocation]) async throws
-    /// Delete every workout this app wrote for `sessionID` (the metadata key
-    /// GloWalkSessionID) — used when the user deletes a walk from history.
+    /// Delete the workout and samples this app wrote for the local `sessionID`.
     func deleteWorkouts(sessionID: String) async throws
 }
 
 enum HealthStoreError: Error {
     case routeFinishFailed
-    case deleteFailed
 }
 
 final class HealthKitStore: HealthStoreProtocol {
@@ -44,33 +42,35 @@ final class HealthKitStore: HealthStoreProtocol {
     }
 
     func deleteWorkouts(sessionID: String) async throws {
-        let predicate = HKQuery.predicateForObjects(
+        let session = HKQuery.predicateForObjects(
             withMetadataKey: HealthWorkoutFactory.sessionIDMetadataKey,
             operatorType: .equalTo,
             value: sessionID)
-        let samples: [HKSample] = try await withCheckedThrowingContinuation { cont in
-            let query = HKSampleQuery(
-                sampleType: HKObjectType.workoutType(),
-                predicate: predicate,
-                limit: HKObjectQueryNoLimit,
-                sortDescriptors: nil) { _, results, error in
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            session, HKQuery.predicateForObjects(from: HKSource.default())
+        ])
+
+        // Match saved objects before deleting. An ungranted data type can have no
+        // matching samples, while a revoked type can still contain older samples.
+        var samples: [HKSample] = []
+        for type in Self.writeTypes {
+            let matches: [HKSample] = try await withCheckedThrowingContinuation { continuation in
+                let query = HKSampleQuery(
+                    sampleType: type, predicate: predicate, limit: HKObjectQueryNoLimit,
+                    sortDescriptors: nil
+                ) { _, results, error in
                     if let error {
-                        cont.resume(throwing: error)
+                        continuation.resume(throwing: error)
                     } else {
-                        cont.resume(returning: results ?? [])
+                        continuation.resume(returning: results ?? [])
                     }
                 }
-            healthStore.execute(query)
-        }
-        guard !samples.isEmpty else { return }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            healthStore.delete(samples) { success, error in
-                if success {
-                    cont.resume()
-                } else {
-                    cont.resume(throwing: error ?? HealthStoreError.deleteFailed)
-                }
+                healthStore.execute(query)
             }
+            samples.append(contentsOf: matches)
+        }
+        if !samples.isEmpty {
+            try await healthStore.delete(samples)
         }
     }
 }

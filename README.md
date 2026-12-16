@@ -24,9 +24,9 @@
 - **Adaptive Walking Light** — Rear-camera feedback controls the torch where available, with a factor model as fallback. Manual adjustments remain in your control.
 
     > **随行自适应照明** — 后摄反馈可用时由闭环控制，否则使用因素模型；手动调光由你掌握。
-- **Apple Health Sync** — With your permission, completed walks are written to the Health app as full workout records: steps, distance, and active duration. Write-only — GloWalk never reads your health data, and nothing leaves your device.
+- **Apple Health Sync** — With your permission, completed walks are written to the Health app as full workout records: steps, distance, and active duration. GloWalk only looks up data it wrote when you ask to delete the matching Health records. Health data stays on your device.
 
-    > **Apple 健康同步** — 经你授权后，完成的步行会以完整运动记录（步数、距离和有效时长）写入「健康」App；仅写入、不读取，健康数据不出设备
+    > **Apple 健康同步** — 经你授权后，完成的步行会以完整运动记录（步数、距离和有效时长）写入「健康」App；在你选择删除对应的健康记录时，应用只查询自身写入的数据。健康数据不出设备
 - **Drag-to-Adjust Brightness** — Drag the glow circle up or down through ten discrete levels and release to keep it, or drag all the way down to the brightness bars to turn the torch fully off.
 
     > **拖动调光** — 拖动中央光晕在十档亮度间调节，松手停留在所选档位；拖到最下方亮度条可完全关闭手电
@@ -56,9 +56,9 @@
   <img src="assets/readme/section-screens.svg" alt="Screens · 界面" width="100%" />
 </p>
 
-| Splash<br>启动 | Walking<br>步行 | Poster<br>海报 |
+| Walking<br>步行 | Walk Details<br>步行详情 | Poster<br>海报 |
 |--------|---------|--------|
-| App icon + tagline<br>应用图标 + 标语 | 5-factor HUD + constellation path<br>五因素 HUD + 星座路径 | Path + moon phase artwork<br>路径 + 月相图 |
+| Light status, walk controls, and constellation trail<br>灯光状态、步行控件与星座轨迹 | Brightness, sensors, and lighting factors<br>亮度、传感器与调光因素 | Route or statistics with moon-phase artwork<br>路线或统计与月相图 |
 
 <p align="center">
   <img src="assets/readme/section-requirements.svg" alt="Requirements · 环境要求" width="100%" />
@@ -83,7 +83,7 @@ GloWalk/
 ├── ViewModels/      # HUDViewModel
 ├── Views/
 │   ├── HUD/         # HUDView, GlowCircleView, ConstellationPathView, MoonWeatherCardView
-│   ├── Launch/      # SplashView, PrivacyConsentView
+│   ├── Launch/      # PrivacyInformationView
 │   ├── History/     # HistoryListView, HistoryPosterView
 │   ├── Poster/      # ArrivalSummaryView
 │   ├── Settings/    # SettingsView, PermissionsView, HelpView
@@ -116,7 +116,7 @@ This formula describes the fallback model. During rear-camera closed-loop contro
 | **Restore auto**<br>**恢复自动** | Single-tap the glow circle<br>单击光晕 |
 | **Torch fully off / on**<br>**完全关灯 / 重新开灯** | Drag the glow circle down to the brightness bars (off), or drag it up (on)<br>把光晕拖到下方亮度条位置（关灯）；上拖一点即恢复 |
 | **Pause / resume**<br>**暂停／继续** | Hold the glow for 0.6s; tap to resume. Locking or leaving the app also pauses.<br>长按光晕 0.6 秒暂停，轻点继续；锁屏或离开应用也会暂停。 |
-| **End walk**<br>**结束步行** | Double-tap the glow circle → confirm → generates poster<br>双击光晕 → 确认 → 生成海报 |
+| **End walk**<br>**结束步行** | Tap Stop or double-tap the glow, then confirm. Walks without a route can be saved as a statistics card.<br>轻点停止或双击光晕并确认。没有路线时可以保存统计纪念卡。 |
 | **Toggle a fallback factor**<br>**切换备用因素** | In fallback automatic mode, tap a factor card; cards are informational during camera closed-loop control<br>备用自动模型生效时可点击因素卡片；摄像头闭环控制期间卡片仅作信息展示 |
 | **Dismiss poster**<br>**关闭海报** | Swipe down on the poster<br>向下滑动海报 |
 | **View past posters**<br>**查看历史海报** | Tap any walk in history to see its poster again<br>步行历史中点击记录，重新查看海报 |
@@ -139,9 +139,13 @@ Build with Xcode 26+ targeting iOS 15.0+. Run on a physical iPhone for full sens
   <img src="assets/readme/section-privacy.svg" alt="Privacy · 隐私" width="100%" />
 </p>
 
-New Health records contain no route coordinates. After 12 seconds without interaction, secondary HUD information fades; touch to reveal it. Paused intervals are excluded from records.
+GloWalk opens to one walking screen. Walk Details offers camera-based lighting, route recording, and step counting. The app asks for each permission when you enable the corresponding feature. You can enable Apple Health sync and local weather in Settings.
 
-> 新健康记录不含路线坐标。12 秒不操作后次要信息淡出，触摸唤回；暂停区间不计入记录。
+After 12 seconds without interaction, guidance and secondary visuals fade while the light status, pause, and stop controls stay accessible. Paused intervals are excluded from records.
+
+> 打开后直接进入同一个步行界面。在「步行详情」启用自动调光、路线或步数时，应用才申请对应权限。Apple 健康同步和当地天气可在设置中启用。
+>
+> 12 秒未操作后，手势提示和次要图案淡出，灯光状态、暂停和结束控件仍可用。暂停区间不计入记录。
 
 See [PRIVACY.md](PRIVACY.md) — all walk data stays on-device; health data is only written to Apple Health with your permission and never leaves your device.
 

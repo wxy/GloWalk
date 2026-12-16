@@ -1,11 +1,10 @@
 import SwiftUI
-import Photos
 
 struct HistoryListView: View {
-    @Environment(\.managedObjectContext) private var viewContext
     @FetchRequest(
         sortDescriptors: [NSSortDescriptor(keyPath: \WalkSession.startTime, ascending: false)],
-        predicate: NSPredicate(format: "endTime != nil AND endType != %@ AND totalSteps > 0 AND totalDistance > 0", "abandoned"),
+        predicate: NSPredicate(format: "endTime != nil AND endType != %@ AND (totalSteps > 0 OR totalDistance > 0 OR (endType == %@ AND activeDuration > 0))",
+                               "abandoned", "completed"),
         animation: .default
     ) private var sessions: FetchedResults<WalkSession>
     /// True while a walk is in progress — shows the "Resume Walk" banner and
@@ -18,6 +17,10 @@ struct HistoryListView: View {
     @State private var selectedSession: WalkSession?
     @State private var showSettings = false
     @State private var showNightMemories = false
+    @State private var recordsToDelete: [WalkSession] = []
+    @State private var showDeleteConfirmation = false
+    @State private var showDeleteError = false
+    @State private var isDeleting = false
     @AppStorage(NightMemoryDiscovery.unseenDefaultsKey) private var hasUnseenNightMemory = false
 
     var body: some View {
@@ -33,8 +36,6 @@ struct HistoryListView: View {
                 if sessions.isEmpty {
                     emptyState
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .gesture(DragGesture(minimumDistance: 60, coordinateSpace: .local)
-                            .onEnded { v in if v.translation.height > 60 { onNewWalk() } })
                 } else {
                     VStack(spacing: 0) {
                         // Header
@@ -110,16 +111,20 @@ struct HistoryListView: View {
                                                     .font(.gloBody(13)).foregroundColor(.white.opacity(0.4))
                                             }
                                             HStack(spacing: 10) {
-                                                Text("🦶\(session.totalSteps)\(L10n.historyUnitSteps)")
-                                                    .font(.gloBody(12))
-                                                Text("📏\(String(format: "%.0f", session.totalDistance))\(L10n.historyUnitMeters)")
-                                                    .font(.gloBody(12))
-                                                if session.endTime != nil {
-                                                    let min = Int(session.duration / 60)
-                                                    Text("⏱\(min)\(L10n.historyUnitMinutes)").font(.gloBody(12))
+                                                if session.totalSteps > 0 {
+                                                    Text("🦶\(session.totalSteps)\(L10n.historyUnitSteps)")
                                                 }
+                                                if session.totalDistance > 0 {
+                                                    Text("📏\(String(format: "%.0f", session.totalDistance))\(L10n.historyUnitMeters)")
+                                                }
+                                                let seconds = Int(session.duration)
+                                                Text("⏱\(String(format: "%d:%02d", seconds / 60, seconds % 60))")
                                             }
-                                            .foregroundColor(.white.opacity(0.4))
+                                            .font(.footnote)
+                                            .foregroundColor(.white.opacity(0.75))
+                                            if session.endType == "interrupted" {
+                                                Text("walk.interrupted").font(.caption).foregroundColor(.gloGold)
+                                            }
                                         }
                                         Spacer()
                                         if session.healthSyncState == HealthSyncState.synced.rawValue {
@@ -136,13 +141,28 @@ struct HistoryListView: View {
                                 .listRowBackground(Color.gloBlackSurface)
                                 .listRowInsets(EdgeInsets())
                             }
-                            .onDelete(perform: deleteSessions)
+                            .onDelete { offsets in
+                                guard !isDeleting else { return }
+                                recordsToDelete = offsets.map { sessions[$0] }
+                                showDeleteConfirmation = true
+                            }
                         }
                         .listStyle(.plain)
-                        .refreshable { onNewWalk() }
                     }
                 }
             }
+        }
+        .confirmationDialog("walk.deleteRecord", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
+            Button("walk.deleteLocal", role: .destructive) { deleteSessions(includingHealth: false) }
+            if recordsToDelete.contains(where: { record in
+                record.healthSyncState == HealthSyncState.synced.rawValue
+                    || record.healthSyncState == HealthSyncState.partial.rawValue
+            }) {
+                Button("walk.deleteWithHealth", role: .destructive) { deleteSessions(includingHealth: true) }
+            }
+        }
+        .alert("walk.deleteFailed", isPresented: $showDeleteError) {
+            Button(L10n.settingsDone, role: .cancel) {}
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(isPresented: $showNightMemories) {
@@ -185,7 +205,6 @@ struct HistoryListView: View {
                 .font(.gloHeadline(18)).foregroundColor(.white)
             VStack(spacing: 8) {
                 Text(L10n.historyEmptyHint1)
-                Text(L10n.historyEmptyHint2)
                 Text(L10n.historyEmptyHint3)
             }
             .font(.gloBody(14)).foregroundColor(.white.opacity(0.5))
@@ -198,29 +217,38 @@ struct HistoryListView: View {
                     }
                     .font(.gloBody(14)).foregroundColor(.gloGold)
                 }
-                Button(L10n.historyStartWalk) {
-                    onNewWalk()
+                if !hasActiveWalk {
+                    Button(L10n.historyStartWalk, action: onNewWalk)
+                        .font(.gloHeadline(16)).foregroundColor(.black)
+                        .padding(.horizontal, 28).padding(.vertical, 10)
+                        .background(Color.gloGold).cornerRadius(20)
                 }
-                .font(.gloHeadline(16)).foregroundColor(.black)
-                .padding(.horizontal, 28).padding(.vertical, 10)
-                .background(Color.gloGold).cornerRadius(20)
             }
             .padding(.top, 8)
         }
     }
 
-    private func deleteSessions(offsets: IndexSet) {
-        let toDelete = offsets.map { sessions[$0] }
-        // Capture session IDs before deletion so the Health cleanup never
-        // touches Core Data objects that have been deleted.
-        let ids = toDelete.compactMap { $0.id?.uuidString }
-        toDelete.forEach(viewContext.delete)
-        PersistenceController.shared.save()
-        guard !ids.isEmpty else { return }
-        let service = HealthSyncService(
-            store: HealthKitStore(),
-            context: PersistenceController.shared.container.viewContext)
-        Task { await service.deleteWorkouts(sessionIDs: ids) }
+    private func deleteSessions(includingHealth: Bool) {
+        let objectIDs = recordsToDelete.map(\.objectID)
+        let healthIDs = recordsToDelete.compactMap { $0.id?.uuidString }
+        recordsToDelete = []
+        isDeleting = true
+        Task {
+            defer { isDeleting = false }
+            do {
+                let persistence = PersistenceController.shared
+                if includingHealth {
+                    let service = HealthSyncService(store: HealthKitStore(), context: persistence.container.viewContext)
+                    guard await service.deleteWorkouts(sessionIDs: healthIDs) else {
+                        showDeleteError = true
+                        return
+                    }
+                }
+                try await persistence.deleteHistory(objectIDs: objectIDs)
+            } catch {
+                showDeleteError = true
+            }
+        }
     }
 
     /// "This week · 3 walks · 2.4 km · 12,000 steps" for the current calendar
@@ -251,6 +279,7 @@ struct HistoryPosterView: View {
     /// drags left/right through them like a photo album.
     let sessions: [WalkSession]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var index: Int
     /// Generated posters for the current record and its neighbours — keyed by
     /// session index, capped to [index-1, index+1] so memory stays bounded.
@@ -260,8 +289,6 @@ struct HistoryPosterView: View {
     @State private var dragOffset: CGFloat = 0
     /// True while the slide-out/slide-in animation is running.
     @State private var isSwitching = false
-    @State private var showShareSheet = false
-    @State private var savedToPhotos = false
 
     private var screenWidth: CGFloat { UIScreen.main.bounds.width }
     /// Magnetic start: the first ~14pt of a drag move damped (×0.35), so the
@@ -276,25 +303,26 @@ struct HistoryPosterView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.gloBlack.ignoresSafeArea()
-
+        VStack(spacing: 8) {
             if let current = posters[index] {
                 ZStack {
                     // Previous page peeking in from the left while dragging.
                     if let prev = posters[index - 1] {
-                        Image(uiImage: prev).resizable().scaledToFill().ignoresSafeArea()
+                        Image(uiImage: prev).resizable().scaledToFit()
                             .offset(x: dragOffset - screenWidth)
                     }
                     // Next page peeking in from the right.
                     if let next = posters[index + 1] {
-                        Image(uiImage: next).resizable().scaledToFill().ignoresSafeArea()
+                        Image(uiImage: next).resizable().scaledToFit()
                             .offset(x: dragOffset + screenWidth)
                     }
                     // The page being dragged.
-                    Image(uiImage: current).resizable().scaledToFill().ignoresSafeArea()
+                    Image(uiImage: current).resizable().scaledToFit()
+                        .accessibilityLabel(Text("walk.posterPreview"))
                         .offset(x: dragOffset)
                 }
+                .frame(maxHeight: .infinity)
+                .clipped()
                 .gesture(
                     DragGesture(minimumDistance: 20)
                         .onChanged { v in
@@ -316,35 +344,17 @@ struct HistoryPosterView: View {
                         .onEnded(handleDrag)
                 )
 
-                VStack {
-                    Spacer()
-                    HStack(spacing: 10) {
-                        HUDButton(icon: "square.and.arrow.up", label: L10n.posterShare,
-                                  bg: Color.gloGold, fg: .black) { showShareSheet = true }
-                        HUDButton(icon: savedToPhotos ? "checkmark" : "square.and.arrow.down",
-                                  label: savedToPhotos ? L10n.posterSaved : L10n.posterSave,
-                                  bg: .clear, fg: .gloGold, border: true) {
-                            guard let img = posters[index] else { return }
-                            PHPhotoLibrary.shared().performChanges({
-                                PHAssetChangeRequest.creationRequestForAsset(from: img)
-                            }) { success, _ in
-                                DispatchQueue.main.async {
-                                    if success { savedToPhotos = true; Haptic.medium() }
-                                }
-                            }
-                        }
-                        HUDButton(icon: "checkmark", label: L10n.posterDone,
-                                  bg: .clear, fg: .white.opacity(0.6), border: true) { dismiss() }
-                    }
-                    .padding(.horizontal, 20).padding(.bottom, 24)
-                }
+                PosterActions(session: sessions[index]) { dismiss() }
+                    .id(sessions[index].objectID)
             } else {
-                ProgressView().tint(.gloGold)
+                ProgressView().tint(.gloGold).frame(maxHeight: .infinity)
+                Button(L10n.posterDone) { dismiss() }.frame(minHeight: 44)
             }
         }
-        .sheet(isPresented: $showShareSheet) {
-            if let img = posters[index] { ShareSheet(items: [img]) }
-        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .tint(.gloGold)
+        .background(Color.gloBlack.ignoresSafeArea())
         .task(id: index) {
             await loadPoster(for: index)
             if index > 0 { await loadPoster(for: index - 1) }
@@ -355,7 +365,8 @@ struct HistoryPosterView: View {
     /// Generate (or reuse) the poster for the session at `i`.
     private func loadPoster(for i: Int) async {
         guard posters[i] == nil else { return }
-        posters[i] = await PosterGenerator.generate(session: sessions[i])
+        let image = await PosterGenerator.generate(session: sessions[i])
+        if !Task.isCancelled, abs(i - index) <= 1 { posters[i] = image }
     }
 
     /// Decide where the finger-release should land: down dismisses, a big
@@ -372,7 +383,7 @@ struct HistoryPosterView: View {
         } else if w > 80, index > 0 {
             slide(to: index - 1)
         } else {
-            withAnimation(.interactiveSpring(response: 0.35, dampingFraction: 0.86)) {
+            withAnimation(reduceMotion ? nil : .interactiveSpring(response: 0.35, dampingFraction: 0.86)) {
                 dragOffset = 0
             }
             Haptic.selection()
@@ -383,13 +394,18 @@ struct HistoryPosterView: View {
     /// The new page has already slid in to its resting position during the
     /// drag/slide-out, so we land it exactly at 0 — no re-slide, no reload.
     private func slide(to newIndex: Int) {
+        if reduceMotion {
+            index = newIndex
+            dragOffset = 0
+            posters = posters.filter { abs($0.key - newIndex) <= 1 }
+            return
+        }
         isSwitching = true
         let direction: CGFloat = newIndex > index ? -1 : 1
         withAnimation(.easeOut(duration: 0.18)) {
             dragOffset = direction * screenWidth
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            savedToPhotos = false
             index = newIndex
             // Keep only the pages we can still reach, so memory stays bounded.
             posters = posters.filter { abs($0.key - newIndex) <= 1 }

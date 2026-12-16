@@ -22,9 +22,11 @@ public class WalkSession: NSManagedObject, Identifiable {
         activeDuration?.doubleValue ?? max(0, (endTime ?? startTime ?? Date()).timeIntervalSince(wrappedStartTime))
     }
 
-    var isCompleteRecord: Bool {
-        totalSteps > 0 && totalDistance > 0 && pathPointsArray.count >= 2 && duration > 0
+    var hasMeasuredActivity: Bool {
+        duration > 0 && (totalSteps > 0 || totalDistance > 0)
     }
+
+    var hasRoute: Bool { (pathPoints?.count ?? 0) >= 2 }
 
     var wrappedStartTime: Date { startTime ?? Date() }
     var wrappedMoonPhase: String { moonPhase ?? "unknown" }
